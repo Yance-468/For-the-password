@@ -1,7 +1,8 @@
 # Not a assword
 
-> 一个给 NeoForge 服务器用的「连接密码 + 防爆破封禁」模组。
+> 一个给 Minecraft 服务器用的「连接密码 + 防爆破 + 机器码封禁」模组。
 >
+> 支持 **NeoForge 1.21.1** 与 **Forge 1.20.1** 两个版本。
 > 服务端显示名 **For the password**，客户端显示名 **Not a assword**（同一个 modId `serverpassword`）。
 
 ## 功能
@@ -12,7 +13,15 @@
 - **密码库不落客户端磁盘**：库由服务器连接时下发到客户端内存，密码发出后立即清空。
 - **每次连接随机选库**：服务器在每次连接随机选一个库，客户端用同一个库加密。
 - **防爆破封禁**：同一 IP 连续错误 10 次封禁 10 分钟，25 次封禁 10 小时。
+- **机器码封禁**：管理员可一条指令封禁玩家的机器码（MAC + 主机名 + 系统信息 → SHA-256），换号、换 IP 都进不来。
 - **没装模组会踢出**：5 秒内没收到密码的客户端会被踢。
+
+## 版本
+
+| 版本 | 加载器 | MC 版本 | 构建方式 |
+|---|---|---|---|
+| `serverpassword-1.21.1-neoforge.jar` | NeoForge | 1.21.1 | 手动 javac（见 `build.ps1`）|
+| `serverpassword-1.20.1-forge.jar` | Forge | 1.20.1 | ForgeGradle 6（见 `serverpassword-1201/`）|
 
 ## 安装
 
@@ -47,9 +56,28 @@ library3=q w e r t y u i o p
 library4=5 0 9 8 7 6 1 2 3 4
 ```
 
+### 服务器 `config/machinebans.txt`
+
+机器码封禁列表（由 `/serverpassword ban` 自动写入）：
+
+```
+# 机器码 SHA-256 玩家名
+a1b2c3... KuangHou
+```
+
 ### 客户端
 
 客户端**不需要**库文件；只需要在 `config/serverpassword.txt` 填同一个数字密码（或者进游戏后 `/serverpassword 密码` 设置）。
+
+## 管理员指令（OP 权限等级 2）
+
+| 指令 | 作用 |
+|---|---|
+| `/serverpassword ban <玩家>` | **封禁该玩家的机器码**并立即踢出 |
+| `/serverpassword unban <机器码>` | 解封机器码 |
+| `/serverpassword list` | 查看机器码封禁列表 |
+
+> 机器码在玩家首次上报密码时记录，所以要先让玩家进过一次。
 
 ## 工作流程
 
@@ -57,30 +85,31 @@ library4=5 0 9 8 7 6 1 2 3 4
 客户端点「加入服务器」
   → 弹出密码输入框（PasswordScreen）
   → 输入数字密码，点连接
-  → 服务器随机选库，把库下发到客户端内存（LibrariesPayload）
-  → 客户端用该库加密密码并上报（PasswordPayload）
+  → 服务器随机选库，把库下发到客户端内存（LibrariesMessage/LibrariesPayload）
+  → 客户端用该库加密密码 + 机器码并上报（PasswordMessage/PasswordPayload）
   → 客户端清空内存中的库
-  → 服务器解密比对：
-      ├─ 正确 → 放行
-      ├─ 错误 → 踢出，累计错误
+  → 服务器检查：
+      ├─ 机器码在封禁列表 → 踢出
+      ├─ IP 在封禁列表 → 踢出
+      ├─ 密码正确 → 放行
+      ├─ 密码错误 → 踢出，累计错误
       └─ 5 秒未收到 → 踢出
 ```
 
 ## 构建
 
-本模组依赖 NeoForge 1.21.1。
+### NeoForge 1.21.1
 
-### 方式 A：Gradle（推荐）
+见 `build.ps1`（需要先准备好 NeoForge 依赖与重映射后的客户端 jar）。
+
+### Forge 1.20.1
 
 ```bash
+cd serverpassword-1201
 ./gradlew build
 ```
 
-产物在 `build/libs/`。
-
-### 方式 B：手动 javac
-
-见 `build.ps1`（需要先准备好 NeoForge 依赖与重映射后的客户端 jar）。
+产物在 `serverpassword-1201/build/libs/`。
 
 ## 密码库说明
 
