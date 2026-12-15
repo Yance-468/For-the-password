@@ -23,7 +23,7 @@ public final class ClientPasswordHandler {
                 String encoded = PasswordCipher.encrypt(chosen, pw);
                 String sealed = E2ee.encrypt(encoded);
                 if (sealed != null) {
-                    ServerPasswordNetworking.sendPassword(sealed, MachineId.compute());
+                    ServerPasswordNetworking.sendPassword(sealed, MachineId.componentsEncoded());
                 } else {
                     notifyPlayer("§c[ServerPassword] 缺少 E2EE 密钥，无法登录：请把服务器的 config/serverpassword.key 复制到客户端 config/ 目录");
                 }

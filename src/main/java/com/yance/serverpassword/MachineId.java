@@ -32,6 +32,7 @@ public final class MachineId {
 
     private static final Object LOCK = new Object();
     private static volatile String cached;
+    private static volatile String encodedCache;
     private static final Set<String> HW_KEYS = Set.of("cpu", "board", "bios", "uuid", "disk", "memory", "gpu", "guid");
 
     /** 后台预热：避免第一次进服发送密码时才去查硬件。 */
@@ -41,7 +42,7 @@ public final class MachineId {
         }
         Thread thread = new Thread(() -> {
             try {
-                compute();
+                componentsEncoded();
             } catch (Throwable ignored) {
             }
         }, "ServerPassword-MachineId");
@@ -91,6 +92,93 @@ public final class MachineId {
         } catch (Exception e) {
             return "unknown";
         }
+    }
+
+    /**
+     * v3 组件指纹（按组件封禁用）：{"v3;type=hash[,hash];..."}
+     * 每个硬件值单独做 SHA-256（带 "SP-HWID-v3|type|" 前缀），列表型硬件（多块硬盘/内存等）按项拆开，
+     * 这样服务器可以按组件封禁：换掉其中一块硬盘，其他组件仍能匹配。
+     */
+    public static String componentsEncoded() {
+        String value = encodedCache;
+        if (value != null) {
+            return value;
+        }
+        synchronized (LOCK) {
+            if (encodedCache != null) {
+                return encodedCache;
+            }
+            try {
+                Map<String, List<String>> comps = rawComponents();
+                if (comps.isEmpty()) {
+                    List<String> fallback = new ArrayList<>();
+                    fallback.add(System.getProperty("os.name", "?") + "|"
+                            + System.getProperty("os.arch", "?") + "|"
+                            + System.getProperty("user.name", "?"));
+                    comps.put("fallback", fallback);
+                }
+                StringBuilder sb = new StringBuilder("v3");
+                for (Map.Entry<String, List<String>> e : comps.entrySet()) {
+                    StringBuilder values = new StringBuilder();
+                    for (String raw : e.getValue()) {
+                        if (values.length() > 0) {
+                            values.append(',');
+                        }
+                        values.append(sha256Hex("SP-HWID-v3|" + e.getKey() + "|" + raw));
+                    }
+                    if (values.length() > 0) {
+                        sb.append(';').append(e.getKey()).append('=').append(values);
+                    }
+                }
+                encodedCache = sb.toString();
+            } catch (Exception e) {
+                encodedCache = "unknown";
+            }
+            return encodedCache;
+        }
+    }
+
+    private static String sha256Hex(String text) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(text.getBytes(StandardCharsets.UTF_8));
+        StringBuilder hex = new StringBuilder();
+        for (byte b : digest) {
+            hex.append(String.format("%02x", b));
+        }
+        return hex.toString();
+    }
+
+    private static Map<String, List<String>> rawComponents() {
+        Map<String, String> parts = new LinkedHashMap<>();
+        if (isWindows()) {
+            collectWindows(parts);
+        } else {
+            collectPosix(parts);
+        }
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : parts.entrySet()) {
+            String key = e.getKey();
+            String value = e.getValue();
+            if (key.equals("disk") || key.equals("memory") || key.equals("gpu")) {
+                List<String> list = new ArrayList<>();
+                for (String item : value.split(",")) {
+                    String s = item.trim();
+                    if (!s.isEmpty()) {
+                        list.add(s);
+                    }
+                }
+                if (!list.isEmpty()) {
+                    out.put(key, list);
+                }
+            } else if (!value.isEmpty()) {
+                out.put(key, List.of(value));
+            }
+        }
+        List<String> macs = macs();
+        if (!macs.isEmpty()) {
+            out.put("mac", macs);
+        }
+        return out;
     }
 
     private static boolean isWindows() {

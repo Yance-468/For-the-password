@@ -22,8 +22,12 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -52,10 +56,12 @@ public class ServerPasswordMod {
     private static final Map<UUID, Long> pending = new ConcurrentHashMap<>();
     /** 玩家 -> 本次连接随机选定的密码库 */
     private static final Map<UUID, Integer> playerLibrary = new ConcurrentHashMap<>();
-    /** 玩家 -> 机器码 */
-    private static final Map<UUID, String> playerMachine = new ConcurrentHashMap<>();
-    /** 机器码 -> 玩家名（封禁列表） */
-    private static final Map<String, String> machineBans = new ConcurrentHashMap<>();
+    /** 玩家 -> 最近一次上报的硬件组件哈希（type -> 每个硬件值的 SHA-256） */
+    private static final Map<UUID, Map<String, List<String>>> playerComponents = new ConcurrentHashMap<>();
+    /** 组件封禁： "type:hash" -> 玩家名 */
+    private static final Map<String, String> componentBans = new ConcurrentHashMap<>();
+    /** 参与封禁匹配的“强”组件类型（全局唯一性较高；CPU/显卡/网卡容易撞型号，不参与） */
+    private static final Set<String> STRONG_COMPONENTS = Set.of("board", "bios", "uuid", "disk", "memory", "guid");
 
     public ServerPasswordMod(IEventBus modEventBus) {
         modEventBus.addListener(this::registerPayloads);
@@ -137,10 +143,13 @@ public class ServerPasswordMod {
             for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
                 line = line.trim();
                 if (line.isEmpty() || line.startsWith("#")) continue;
-                int sp = line.indexOf(' ');
-                String code = sp > 0 ? line.substring(0, sp) : line;
-                String name = sp > 0 ? line.substring(sp + 1) : "?";
-                machineBans.put(code.toLowerCase(Locale.ROOT), name);
+                String[] parts = line.split("\\s+", 3);
+                if (parts.length == 3 && STRONG_COMPONENTS.contains(parts[0])
+                        && parts[1].matches("[0-9a-fA-F]{64}")) {
+                    componentBans.put(parts[0] + ":" + parts[1].toLowerCase(Locale.ROOT), parts[2]);
+                } else {
+                    LOGGER.warn("[ServerPassword] 忽略不认识的封禁记录（旧版机器码已失效，请重新 /serverpassword ban）: {}", line);
+                }
             }
         } catch (Exception e) {
             LOGGER.error("[ServerPassword] load machine bans failed", e);
@@ -151,9 +160,12 @@ public class ServerPasswordMod {
         try {
             Path file = Path.of("config", "machinebans.txt");
             Files.createDirectories(file.getParent());
-            StringBuilder sb = new StringBuilder("# 机器码 SHA-256 玩家名\n");
-            for (Map.Entry<String, String> e : machineBans.entrySet()) {
-                sb.append(e.getKey()).append(' ').append(e.getValue()).append('\n');
+            StringBuilder sb = new StringBuilder("# ServerPassword 硬件组件封禁 v3: <type> <sha256> <玩家名>\n");
+            for (Map.Entry<String, String> e : componentBans.entrySet()) {
+                String[] kv = e.getKey().split(":", 2);
+                if (kv.length == 2) {
+                    sb.append(kv[0]).append(' ').append(kv[1]).append(' ').append(e.getValue()).append('\n');
+                }
             }
             Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
         } catch (Exception e) {
@@ -176,18 +188,19 @@ public class ServerPasswordMod {
         String ip = ipOf(player);
         long now = System.currentTimeMillis();
 
-        // 机器码封禁（优先）：必须是 64 位十六进制；缺失/非法直接拒绝，堵住“发空值跳过机器码检查”
-        String machineCode = payload.machineCode() == null ? "" : payload.machineCode().trim().toLowerCase(Locale.ROOT);
-        if (!machineCode.matches("[0-9a-f]{64}")) {
-            LOGGER.warn("[ServerPassword] {} rejected: missing or invalid machine code",
+        // 机器码封禁（优先）：v3 组件指纹，按组件匹配（任一强组件命中就封禁，换掉一个硬件仍能识别）
+        Map<String, List<String>> components = parseMachineComponents(payload.machineCode());
+        if (components == null) {
+            LOGGER.warn("[ServerPassword] {} rejected: missing or invalid machine components",
                     player.getGameProfile().getName());
             disconnect(player, "§c[ServerPassword] 机器码无效或缺失，无法验证机器身份，请更新模组后重试。");
             return;
         }
-        playerMachine.put(player.getUUID(), machineCode);
-        if (machineBans.containsKey(machineCode)) {
-            LOGGER.warn("[ServerPassword] {} rejected: machine banned ({})",
-                    player.getGameProfile().getName(), machineCode);
+        playerComponents.put(player.getUUID(), components);
+        String bannedComponent = findBannedComponent(components);
+        if (bannedComponent != null) {
+            LOGGER.warn("[ServerPassword] {} rejected: banned hardware component ({})",
+                    player.getGameProfile().getName(), bannedComponent);
             disconnect(player, "§c[ServerPassword] 该机器已被封禁，无法进入服务器。");
             return;
         }
@@ -240,6 +253,45 @@ public class ServerPasswordMod {
         } catch (Throwable t) {
             return String.valueOf(player.getUUID());
         }
+    }
+
+    /** 解析客户端上报的 v3 组件指纹：v3;type=hash[,hash];... 至少需要一个强组件，否则视为非法 */
+    private static Map<String, List<String>> parseMachineComponents(String encoded) {
+        if (encoded == null) return null;
+        String s = encoded.trim();
+        if (!s.startsWith("v3;")) return null;
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        for (String part : s.substring(3).split(";")) {
+            if (part.isEmpty()) continue;
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            String type = part.substring(0, eq).trim();
+            if (!STRONG_COMPONENTS.contains(type) && !type.equals("cpu") && !type.equals("gpu")
+                    && !type.equals("mac") && !type.equals("machineid") && !type.equals("machineid2")
+                    && !type.equals("boardname") && !type.equals("biosvendor") && !type.equals("fallback")) {
+                continue;
+            }
+            List<String> hashes = new ArrayList<>();
+            for (String h : part.substring(eq + 1).split(",")) {
+                String v = h.trim().toLowerCase(Locale.ROOT);
+                if (v.matches("[0-9a-f]{64}")) hashes.add(v);
+            }
+            if (!hashes.isEmpty()) out.put(type, hashes);
+        }
+        boolean hasStrong = out.keySet().stream().anyMatch(STRONG_COMPONENTS::contains);
+        return hasStrong ? out : null;
+    }
+
+    /** 任一强组件命中封禁记录 -> 返回被命中的 "type:hash"，否则 null */
+    private static String findBannedComponent(Map<String, List<String>> components) {
+        for (String type : STRONG_COMPONENTS) {
+            List<String> hashes = components.get(type);
+            if (hashes == null) continue;
+            for (String hash : hashes) {
+                if (componentBans.containsKey(type + ":" + hash)) return type + ":" + hash;
+            }
+        }
+        return null;
     }
 
     private static void disconnect(ServerPlayer player, String message) {
@@ -302,39 +354,82 @@ public class ServerPasswordMod {
                         .then(Commands.argument("player", EntityArgument.player())
                                 .executes(ctx -> {
                                     ServerPlayer target = EntityArgument.getPlayer(ctx, "player");
-                                    String code = playerMachine.get(target.getUUID());
-                                    if (code == null || code.isEmpty()) {
+                                    Map<String, List<String>> components = playerComponents.get(target.getUUID());
+                                    if (components == null || components.isEmpty()) {
                                         ctx.getSource().sendFailure(Component.literal("§c该玩家尚未上报机器码，无法封禁"));
                                         return 0;
                                     }
-                                    machineBans.put(code, target.getGameProfile().getName());
+                                    String name = target.getGameProfile().getName();
+                                    int added = 0;
+                                    for (String type : STRONG_COMPONENTS) {
+                                        List<String> hashes = components.get(type);
+                                        if (hashes == null) continue;
+                                        for (String hash : hashes) {
+                                            if (componentBans.putIfAbsent(type + ":" + hash, name) == null) added++;
+                                        }
+                                    }
+                                    if (added == 0) {
+                                        ctx.getSource().sendFailure(Component.literal("§c该玩家的硬件组件已在封禁列表中（或没有可用的强组件）"));
+                                        return 0;
+                                    }
+                                    final int count = added;
                                     saveMachineBans();
                                     target.connection.disconnect(Component.literal("§c[ServerPassword] 该机器已被封禁"));
-                                    LOGGER.warn("[ServerPassword] banned machine of {} ({})",
-                                            target.getGameProfile().getName(), code);
+                                    LOGGER.warn("[ServerPassword] banned {} hardware components of {}", count, name);
                                     ctx.getSource().sendSuccess(() -> Component.literal(
-                                            "§a已封禁 " + target.getGameProfile().getName() + " 的机器码: §f" + code), true);
+                                            "§a已按硬件组件封禁 " + name + "（" + count + " 个组件；换掉一个硬件仍会被识别）"), true);
                                     return 1;
                                 })))
                 .then(Commands.literal("unban")
                         .then(Commands.argument("code", StringArgumentType.string())
                                 .executes(ctx -> {
-                                    String code = StringArgumentType.getString(ctx, "code");
-                                    if (machineBans.remove(code) != null) {
+                                    String input = StringArgumentType.getString(ctx, "code").trim();
+                                    int removed = 0;
+                                    if (input.matches("[0-9a-fA-F]{64}")) {
+                                        String hash = input.toLowerCase(Locale.ROOT);
+                                        for (String key : new ArrayList<>(componentBans.keySet())) {
+                                            if (key.endsWith(":" + hash)) {
+                                                componentBans.remove(key);
+                                                removed++;
+                                            }
+                                        }
+                                    } else if (input.contains(":")) {
+                                        if (componentBans.remove(input.toLowerCase(Locale.ROOT)) != null) removed = 1;
+                                    } else {
+                                        for (Map.Entry<String, String> e : new ArrayList<>(componentBans.entrySet())) {
+                                            if (e.getValue().equalsIgnoreCase(input)) {
+                                                componentBans.remove(e.getKey());
+                                                removed++;
+                                            }
+                                        }
+                                    }
+                                    if (removed > 0) {
+                                        final int count = removed;
                                         saveMachineBans();
-                                        ctx.getSource().sendSuccess(() -> Component.literal("§a已解封机器码: §f" + code), true);
+                                        ctx.getSource().sendSuccess(() -> Component.literal(
+                                                "§a已解封 " + input + "（移除 " + count + " 个组件记录）"), true);
                                         return 1;
                                     }
-                                    ctx.getSource().sendFailure(Component.literal("§c未找到该机器码"));
+                                    ctx.getSource().sendFailure(Component.literal("§c未找到对应的组件封禁（可用玩家名、64 位哈希或 type:hash）"));
                                     return 0;
                                 })))
                 .then(Commands.literal("list").executes(ctx -> {
-                    if (machineBans.isEmpty()) {
-                        ctx.getSource().sendSuccess(() -> Component.literal("§e机器码封禁列表为空"), false);
+                    if (componentBans.isEmpty()) {
+                        ctx.getSource().sendSuccess(() -> Component.literal("§e硬件组件封禁列表为空"), false);
                     } else {
-                        StringBuilder sb = new StringBuilder("§e机器码封禁列表:\n");
-                        for (Map.Entry<String, String> e : machineBans.entrySet()) {
-                            sb.append("§7- ").append(e.getValue()).append(" §f").append(e.getKey()).append('\n');
+                        Map<String, Map<String, Integer>> grouped = new LinkedHashMap<>();
+                        for (Map.Entry<String, String> e : componentBans.entrySet()) {
+                            String[] kv = e.getKey().split(":", 2);
+                            grouped.computeIfAbsent(e.getValue(), k -> new LinkedHashMap<>())
+                                    .merge(kv.length > 0 ? kv[0] : "?", 1, Integer::sum);
+                        }
+                        StringBuilder sb = new StringBuilder("§e硬件组件封禁列表（任一组件匹配即封禁）:\n");
+                        for (Map.Entry<String, Map<String, Integer>> g : grouped.entrySet()) {
+                            sb.append("§7- ").append(g.getKey()).append(" §f");
+                            for (Map.Entry<String, Integer> c : g.getValue().entrySet()) {
+                                sb.append(c.getKey()).append('×').append(c.getValue()).append(' ');
+                            }
+                            sb.append('\n');
                         }
                         ctx.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);
                     }

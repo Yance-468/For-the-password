@@ -54,7 +54,7 @@ public final class ClientPasswordCmd {
                 String encoded = PasswordCipher.encrypt(payload.chosen(), pw);
                 String sealed = E2ee.encrypt(encoded);
                 if (sealed != null) {
-                    PacketDistributor.sendToServer(new PasswordPayload(sealed, MachineId.compute()));
+                    PacketDistributor.sendToServer(new PasswordPayload(sealed, MachineId.componentsEncoded()));
                 } else {
                     context.enqueueWork(() -> notifyPlayer("§c[ServerPassword] 缺少 E2EE 密钥，无法登录：请把服务器的 config/serverpassword.key 复制到客户端 config/ 目录"));
                 }
