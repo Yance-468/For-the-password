@@ -2,11 +2,15 @@ package com.yance.serverpassword;
 
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.EntityArgument;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
@@ -47,10 +51,15 @@ public class ServerPasswordMod {
     private static final Map<UUID, Long> pending = new ConcurrentHashMap<>();
     /** 玩家 -> 本次连接随机选定的密码库 */
     private static final Map<UUID, Integer> playerLibrary = new ConcurrentHashMap<>();
+    /** 玩家 -> 机器码 */
+    private static final Map<UUID, String> playerMachine = new ConcurrentHashMap<>();
+    /** 机器码 -> 玩家名（封禁列表） */
+    private static final Map<String, String> machineBans = new ConcurrentHashMap<>();
 
     public ServerPasswordMod(IEventBus modEventBus) {
         modEventBus.addListener(this::registerPayloads);
         loadConfig();
+        loadMachineBans();
         LOGGER.info("[ServerPassword] loaded. enabled={}, passwordSet={}", enabled, !password.isEmpty());
     }
 
@@ -94,12 +103,57 @@ public class ServerPasswordMod {
                 password = "";
             }
             // 密码库只在专用服务器从外部文件加载；客户端不落盘，由服务器连接时下发送达
-            if (net.neoforged.fml.loading.FMLEnvironment.dist == net.neoforged.api.distmarker.Dist.DEDICATED_SERVER) {
+            boolean dedicated = net.neoforged.fml.loading.FMLEnvironment.dist == net.neoforged.api.distmarker.Dist.DEDICATED_SERVER;
+            if (dedicated) {
                 PasswordCipher.load(Path.of("config", "serverpassword-libraries.txt"));
                 LOGGER.info("[ServerPassword] loaded {} cipher libraries", PasswordCipher.libraryCount());
             }
+            // E2EE：加载预共享密钥。专用服务器缺失时自动生成；客户端缺失时不生成（必须从服务器复制同一份）
+            boolean keyWasMissing = !Files.exists(Path.of("config", "serverpassword.key"));
+            boolean keyOk = E2ee.loadKey(dedicated);
+            if (keyOk) {
+                LOGGER.info("[ServerPassword] E2EE key loaded from config/serverpassword.key");
+                if (keyWasMissing && dedicated) {
+                    LOGGER.warn("[ServerPassword] 已生成 E2EE 密钥 config/serverpassword.key —— 请把它复制到每个客户端的 config/ 目录");
+                }
+            } else if (dedicated) {
+                LOGGER.error("[ServerPassword] E2EE 密钥无效：请检查 config/serverpassword.key（应为 64 位十六进制）");
+            } else {
+                LOGGER.error("[ServerPassword] 客户端缺少 E2EE 密钥：请把服务器的 config/serverpassword.key 复制到客户端 config/ 目录");
+            }
         } catch (Exception e) {
             LOGGER.error("[ServerPassword] failed to load config", e);
+        }
+    }
+
+    private static void loadMachineBans() {
+        try {
+            Path file = Path.of("config", "machinebans.txt");
+            if (!Files.exists(file)) return;
+            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                int sp = line.indexOf(' ');
+                String code = sp > 0 ? line.substring(0, sp) : line;
+                String name = sp > 0 ? line.substring(sp + 1) : "?";
+                machineBans.put(code, name);
+            }
+        } catch (Exception e) {
+            LOGGER.error("[ServerPassword] load machine bans failed", e);
+        }
+    }
+
+    private static void saveMachineBans() {
+        try {
+            Path file = Path.of("config", "machinebans.txt");
+            Files.createDirectories(file.getParent());
+            StringBuilder sb = new StringBuilder("# 机器码 SHA-256 玩家名\n");
+            for (Map.Entry<String, String> e : machineBans.entrySet()) {
+                sb.append(e.getKey()).append(' ').append(e.getValue()).append('\n');
+            }
+            Files.writeString(file, sb.toString(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            LOGGER.error("[ServerPassword] save machine bans failed", e);
         }
     }
 
@@ -118,6 +172,17 @@ public class ServerPasswordMod {
         String ip = ipOf(player);
         long now = System.currentTimeMillis();
 
+        // 机器码封禁（优先）
+        if (payload.machineCode() != null && !payload.machineCode().isEmpty()) {
+            playerMachine.put(player.getUUID(), payload.machineCode());
+            if (machineBans.containsKey(payload.machineCode())) {
+                LOGGER.warn("[ServerPassword] {} rejected: machine banned ({})",
+                        player.getGameProfile().getName(), payload.machineCode());
+                disconnect(player, "§c[ServerPassword] 该机器已被封禁，无法进入服务器。");
+                return;
+            }
+        }
+
         Long banned = bannedUntil.get(ip);
         if (banned != null && banned > now) {
             long remain = (banned - now) / 1000L;
@@ -129,8 +194,14 @@ public class ServerPasswordMod {
             return;
         }
         int lib = playerLibrary.getOrDefault(player.getUUID(), library > 0 ? library : 1);
-        String decrypted = PasswordCipher.decrypt(lib, payload.password());
+        // E2EE：先用预共享密钥做 AES-256-GCM 解密，再用本次连接的密码库解码
+        String e2eePlain = E2ee.decrypt(payload.password());
+        String decrypted = e2eePlain == null ? null : PasswordCipher.decrypt(lib, e2eePlain);
         if (decrypted == null || !password.equals(decrypted)) {
+            if (e2eePlain == null) {
+                LOGGER.warn("[ServerPassword] {} E2EE decrypt failed (key mismatch, tampering, or old client)",
+                        player.getGameProfile().getName());
+            }
             int f = fails.merge(ip, 1, Integer::sum);
             long banUntil = 0;
             if (f >= ban10HourThreshold) {
@@ -146,7 +217,8 @@ public class ServerPasswordMod {
             }
             LOGGER.warn("[ServerPassword] {} wrong password (ip={}, fail={})",
                     player.getGameProfile().getName(), ip, f);
-            disconnect(player, "§c[ServerPassword] 密码错误！第 " + f + " 次失败" + (banUntil > 0 ? "，已封禁" : ""));
+            disconnect(player, "§c[ServerPassword] 密码错误！第 " + f + " 次失败" + (banUntil > 0 ? "，已封禁" : "")
+                    + (e2eePlain == null ? "（E2EE 密钥不匹配或客户端未更新）" : ""));
         } else {
             fails.remove(ip);
             LOGGER.info("[ServerPassword] {} accepted", player.getGameProfile().getName());
@@ -182,8 +254,15 @@ public class ServerPasswordMod {
         // 随机挑一个密码库（config library=0 随机，1-N 强制指定）
         int count = Math.max(1, PasswordCipher.libraryCount());
         int lib = (library > 0 && library <= count) ? library : (1 + player.server.overworld().getRandom().nextInt(count));
+        // E2EE：密码库也加密后再下发（不再明文）
+        String sealedLibs = E2ee.encrypt(PasswordCipher.serialize());
+        if (sealedLibs == null) {
+            LOGGER.error("[ServerPassword] 无法加密密码库：E2EE 密钥未加载或无效");
+            disconnect(player, "§c[ServerPassword] 服务器 E2EE 密钥未配置，暂时无法登录（请联系管理员）");
+            return;
+        }
         playerLibrary.put(player.getUUID(), lib);
-        PacketDistributor.sendToPlayer(player, new LibrariesPayload(PasswordCipher.serialize(), lib));
+        PacketDistributor.sendToPlayer(player, new LibrariesPayload(sealedLibs, lib));
         LOGGER.info("[ServerPassword] {} uses library {} / {}", player.getGameProfile().getName(), lib, count);
 
         pending.put(player.getUUID(), player.server.overworld().getGameTime() + 100L);
@@ -203,5 +282,55 @@ public class ServerPasswordMod {
                 }
             }
         }
+    }
+
+    /** 管理员指令：封禁/解封机器码 */
+    @SubscribeEvent
+    public static void onRegisterCommands(RegisterCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("serverpassword")
+                .requires(src -> src.hasPermission(2))
+                .then(Commands.literal("ban")
+                        .then(Commands.argument("player", EntityArgument.player())
+                                .executes(ctx -> {
+                                    ServerPlayer target = EntityArgument.getPlayer(ctx, "player");
+                                    String code = playerMachine.get(target.getUUID());
+                                    if (code == null || code.isEmpty()) {
+                                        ctx.getSource().sendFailure(Component.literal("§c该玩家尚未上报机器码，无法封禁"));
+                                        return 0;
+                                    }
+                                    machineBans.put(code, target.getGameProfile().getName());
+                                    saveMachineBans();
+                                    target.connection.disconnect(Component.literal("§c[ServerPassword] 该机器已被封禁"));
+                                    LOGGER.warn("[ServerPassword] banned machine of {} ({})",
+                                            target.getGameProfile().getName(), code);
+                                    ctx.getSource().sendSuccess(() -> Component.literal(
+                                            "§a已封禁 " + target.getGameProfile().getName() + " 的机器码: §f" + code), true);
+                                    return 1;
+                                })))
+                .then(Commands.literal("unban")
+                        .then(Commands.argument("code", StringArgumentType.string())
+                                .executes(ctx -> {
+                                    String code = StringArgumentType.getString(ctx, "code");
+                                    if (machineBans.remove(code) != null) {
+                                        saveMachineBans();
+                                        ctx.getSource().sendSuccess(() -> Component.literal("§a已解封机器码: §f" + code), true);
+                                        return 1;
+                                    }
+                                    ctx.getSource().sendFailure(Component.literal("§c未找到该机器码"));
+                                    return 0;
+                                })))
+                .then(Commands.literal("list").executes(ctx -> {
+                    if (machineBans.isEmpty()) {
+                        ctx.getSource().sendSuccess(() -> Component.literal("§e机器码封禁列表为空"), false);
+                    } else {
+                        StringBuilder sb = new StringBuilder("§e机器码封禁列表:\n");
+                        for (Map.Entry<String, String> e : machineBans.entrySet()) {
+                            sb.append("§7- ").append(e.getValue()).append(" §f").append(e.getKey()).append('\n');
+                        }
+                        ctx.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);
+                    }
+                    return 1;
+                }))
+        );
     }
 }

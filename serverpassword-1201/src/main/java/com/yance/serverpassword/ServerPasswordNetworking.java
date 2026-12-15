@@ -34,10 +34,13 @@ public final class ServerPasswordNetworking {
                 .add();
     }
 
-    /** 服务器 -> 客户端：下发密码库 */
-    public static void sendLibraries(ServerPlayer player, int chosen) {
+    /** 服务器 -> 客户端：下发密码库（E2EE 加密）。密钥不可用时返回 false */
+    public static boolean sendLibraries(ServerPlayer player, int chosen) {
+        String sealed = E2ee.encrypt(PasswordCipher.serialize());
+        if (sealed == null) return false;
         CHANNEL.send(PacketDistributor.PLAYER.with(() -> player),
-                new LibrariesMessage(PasswordCipher.serialize(), chosen));
+                new LibrariesMessage(sealed, chosen));
+        return true;
     }
 
     /** 客户端 -> 服务器：上报加密后的密码 + 机器码 */

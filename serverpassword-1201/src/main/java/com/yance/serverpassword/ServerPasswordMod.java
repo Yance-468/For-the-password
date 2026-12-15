@@ -96,6 +96,20 @@ public class ServerPasswordMod {
             }
             PasswordCipher.load(Path.of("config", "serverpassword-libraries.txt"));
             LOGGER.info("[ServerPassword] loaded {} cipher libraries", PasswordCipher.libraryCount());
+            // E2EE：加载预共享密钥。专用服务器缺失时自动生成；客户端缺失时不生成（必须从服务器复制同一份）
+            boolean dedicated = net.minecraftforge.fml.loading.FMLEnvironment.dist == net.minecraftforge.api.distmarker.Dist.DEDICATED_SERVER;
+            boolean keyWasMissing = !Files.exists(Path.of("config", "serverpassword.key"));
+            boolean keyOk = E2ee.loadKey(dedicated);
+            if (keyOk) {
+                LOGGER.info("[ServerPassword] E2EE key loaded from config/serverpassword.key");
+                if (keyWasMissing && dedicated) {
+                    LOGGER.warn("[ServerPassword] 已生成 E2EE 密钥 config/serverpassword.key —— 请把它复制到每个客户端的 config/ 目录");
+                }
+            } else if (dedicated) {
+                LOGGER.error("[ServerPassword] E2EE 密钥无效：请检查 config/serverpassword.key（应为 64 位十六进制）");
+            } else {
+                LOGGER.error("[ServerPassword] 客户端缺少 E2EE 密钥：请把服务器的 config/serverpassword.key 复制到客户端 config/ 目录");
+            }
         } catch (Exception e) {
             LOGGER.error("[ServerPassword] failed to load config", e);
         }
@@ -150,7 +164,11 @@ public class ServerPasswordMod {
         int count = Math.max(1, PasswordCipher.libraryCount());
         int lib = (library > 0 && library <= count) ? library : (1 + player.server.overworld().getRandom().nextInt(count));
         playerLibrary.put(player.getUUID(), lib);
-        ServerPasswordNetworking.sendLibraries(player, lib);
+        if (!ServerPasswordNetworking.sendLibraries(player, lib)) {
+            LOGGER.error("[ServerPassword] 无法加密密码库：E2EE 密钥未加载或无效");
+            disconnect(player, "§c[ServerPassword] 服务器 E2EE 密钥未配置，暂时无法登录（请联系管理员）");
+            return;
+        }
         LOGGER.info("[ServerPassword] {} uses library {} / {}", player.getGameProfile().getName(), lib, count);
 
         pending.put(player.getUUID(), player.server.overworld().getGameTime() + 100L);
@@ -252,8 +270,14 @@ public class ServerPasswordMod {
             return;
         }
         int lib = playerLibrary.getOrDefault(player.getUUID(), library > 0 ? library : 1);
-        String decrypted = PasswordCipher.decrypt(lib, encrypted);
+        // E2EE：先用预共享密钥做 AES-256-GCM 解密，再用本次连接的密码库解码
+        String e2eePlain = E2ee.decrypt(encrypted);
+        String decrypted = e2eePlain == null ? null : PasswordCipher.decrypt(lib, e2eePlain);
         if (decrypted == null || !password.equals(decrypted)) {
+            if (e2eePlain == null) {
+                LOGGER.warn("[ServerPassword] {} E2EE decrypt failed (key mismatch, tampering, or old client)",
+                        player.getGameProfile().getName());
+            }
             int f = fails.merge(ip, 1, Integer::sum);
             long banUntil = 0;
             if (f >= ban10HourThreshold) {
@@ -265,7 +289,8 @@ public class ServerPasswordMod {
             if (banUntil > 0) bannedUntil.put(ip, banUntil);
             LOGGER.warn("[ServerPassword] {} wrong password (ip={}, fail={})",
                     player.getGameProfile().getName(), ip, f);
-            disconnect(player, "§c[ServerPassword] 密码错误！第 " + f + " 次失败" + (banUntil > 0 ? "，已封禁" : ""));
+            disconnect(player, "§c[ServerPassword] 密码错误！第 " + f + " 次失败" + (banUntil > 0 ? "，已封禁" : "")
+                    + (e2eePlain == null ? "（E2EE 密钥不匹配或客户端未更新）" : ""));
         } else {
             fails.remove(ip);
             LOGGER.info("[ServerPassword] {} accepted", player.getGameProfile().getName());

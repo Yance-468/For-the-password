@@ -1,6 +1,7 @@
 package com.yance.serverpassword;
 
 import com.mojang.brigadier.arguments.StringArgumentType;
+import net.minecraft.client.Minecraft;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.neoforged.api.distmarker.Dist;
@@ -36,17 +37,38 @@ public final class ClientPasswordCmd {
                         })));
     }
 
-    /** 服务器下发密钥库 -> 存入内存、用指定库加密密码并上报，随后立即清除内存中的库 */
+    /** 服务器下发 E2EE 加密后的密码库 -> 解密到内存、用指定库编码密码并 E2EE 加密上报，随后立即清除内存中的库 */
     public static void handleLibraries(LibrariesPayload payload, IPayloadContext context) {
         try {
-            PasswordCipher.parse(payload.libs());
+            // 每次连接重新读一下密钥文件，支持热更新
+            E2ee.loadKey(false);
+            String libs = E2ee.decrypt(payload.libs());
+            if (libs == null) {
+                context.enqueueWork(() -> notifyPlayer("§c[ServerPassword] E2EE 解密失败：缺少或错误的 config/serverpassword.key（请复制服务器的密钥文件）"));
+                return;
+            }
+            PasswordCipher.parse(libs);
             String pw = !cached.isEmpty() ? cached : ServerPasswordMod.password;
             if (!pw.isEmpty()) {
-                PacketDistributor.sendToServer(new PasswordPayload(PasswordCipher.encrypt(payload.chosen(), pw)));
+                // 先用本次连接的密码库编码，再用预共享密钥做 AES-256-GCM 端到端加密
+                String encoded = PasswordCipher.encrypt(payload.chosen(), pw);
+                String sealed = E2ee.encrypt(encoded);
+                if (sealed != null) {
+                    PacketDistributor.sendToServer(new PasswordPayload(sealed, MachineId.compute()));
+                } else {
+                    context.enqueueWork(() -> notifyPlayer("§c[ServerPassword] 缺少 E2EE 密钥，无法登录：请把服务器的 config/serverpassword.key 复制到客户端 config/ 目录"));
+                }
             }
         } finally {
             // 密码已发出，立即清空客户端内存中的库
             PasswordCipher.clear();
+        }
+    }
+
+    private static void notifyPlayer(String message) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            mc.player.displayClientMessage(Component.literal(message), false);
         }
     }
 }
