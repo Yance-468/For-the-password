@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -51,6 +52,9 @@ public class ServerPasswordMod {
         loadConfig();
         loadMachineBans();
         ServerPasswordNetworking.register();
+        if (net.minecraftforge.fml.loading.FMLEnvironment.dist.isClient()) {
+            MachineId.prewarm();
+        }
         LOGGER.info("[ServerPassword] loaded. enabled={}, passwordSet={}, machineBans={}",
                 enabled, !password.isEmpty(), machineBans.size());
     }
@@ -125,7 +129,7 @@ public class ServerPasswordMod {
                 int sp = line.indexOf(' ');
                 String code = sp > 0 ? line.substring(0, sp) : line;
                 String name = sp > 0 ? line.substring(sp + 1) : "?";
-                machineBans.put(code, name);
+                machineBans.put(code.toLowerCase(Locale.ROOT), name);
             }
         } catch (Exception e) {
             LOGGER.error("[ServerPassword] load machine bans failed", e);
@@ -248,15 +252,20 @@ public class ServerPasswordMod {
         String ip = ipOf(player);
         long now = System.currentTimeMillis();
 
-        // 机器码封禁（优先）
-        if (machineCode != null && !machineCode.isEmpty()) {
-            playerMachine.put(player.getUUID(), machineCode);
-            if (machineBans.containsKey(machineCode)) {
-                LOGGER.warn("[ServerPassword] {} rejected: machine banned ({})",
-                        player.getGameProfile().getName(), machineCode);
-                disconnect(player, "§c[ServerPassword] 该机器已被封禁，无法进入服务器。");
-                return;
-            }
+        // 机器码封禁（优先）：必须是 64 位十六进制；缺失/非法直接拒绝，堵住“发空值跳过机器码检查”
+        String code = machineCode == null ? "" : machineCode.trim().toLowerCase(Locale.ROOT);
+        if (!code.matches("[0-9a-f]{64}")) {
+            LOGGER.warn("[ServerPassword] {} rejected: missing or invalid machine code",
+                    player.getGameProfile().getName());
+            disconnect(player, "§c[ServerPassword] 机器码无效或缺失，无法验证机器身份，请更新模组后重试。");
+            return;
+        }
+        playerMachine.put(player.getUUID(), code);
+        if (machineBans.containsKey(code)) {
+            LOGGER.warn("[ServerPassword] {} rejected: machine banned ({})",
+                    player.getGameProfile().getName(), code);
+            disconnect(player, "§c[ServerPassword] 该机器已被封禁，无法进入服务器。");
+            return;
         }
 
         Long banned = bannedUntil.get(ip);
